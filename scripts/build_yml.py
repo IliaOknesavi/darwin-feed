@@ -56,6 +56,13 @@ ZERO_PRICE = False    # подставить 0 там, где цены нет, �
 # с которого владелец хочет начать переключение, чтобы на витрине ничего не дрогнуло.
 APPROVED: set[str] | None = None
 YANDEX_DESCRIPTION_LIMIT = 3000
+NORMALIZE_1C = False  # включается ключом --normalize-1c: приводит названия характеристик 1С по param_aliases.json
+PARAM_ALIASES: dict[str, str] = {}
+
+
+def _load_aliases() -> dict[str, str]:
+    p = ROOT / "scripts" / "param_aliases.json"
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
 
 # Адреса, которые на сайте действительно существуют. Ссылка на что-либо иное
 # превращается в обычный текст: карточки ссылаются на хаб-страницы («Подготовка участка»,
@@ -212,8 +219,9 @@ def md_to_html(md: str) -> str:
         )
         if chunk.startswith("|"):
             continue  # таблицы витрина рисует сама из характеристик
-        if m := re.match(r"^#{1,6}\s+(.*)$", chunk):
-            out.append(f"<h3>{m.group(1)}</h3>")
+        if m := re.match(r"^(#{1,6})\s+(.*)$", chunk):
+            tag = "h4" if len(m.group(1)) >= 3 else "h3"
+            out.append(f"<{tag}>{m.group(2)}</{tag}>")
         elif re.match(r"^[-*]\s", chunk):
             items = "".join(
                 f"<li>{re.sub(r'^[-*]\s+', '', ln).strip()}</li>"
@@ -285,9 +293,19 @@ def collect(picture_base: str | None, *, pass_through: bool = False,
         for name, value in (front.get("yml_params") or {}).items() if isinstance(front.get("yml_params"), dict) else []:
             o.params.append((name, str(value)))
         if not o.params:
+            seen_names: dict[str, list[str]] = {}
             for name, value in (p.get("attributes") or {}).items():
-                if str(value).strip():
-                    o.params.append((str(name).strip(), str(value).strip()))
+                v = str(value).strip()
+                if not v:
+                    continue
+                k = str(name).strip()
+                if NORMALIZE_1C and PARAM_ALIASES:
+                    k = PARAM_ALIASES.get(k.lower(), k)
+                if k not in seen_names:
+                    seen_names[k] = [v]
+                elif v not in seen_names[k]:
+                    seen_names[k].append(v)
+            o.params = [(k, "; ".join(vs)) for k, vs in seen_names.items()]
         o.params = [(n, v) for n, v in o.params if n.strip().rstrip(":").lower() not in VARIANT_AXES]
 
         # Картинки. Те, что уже на сайте, — готовые публичные ссылки, берём как есть.
@@ -475,6 +493,8 @@ def main() -> int:
                     help=f"Отсекать описания длиннее N знаков "
                          f"(правило Яндекс.Маркета — {YANDEX_DESCRIPTION_LIMIT}; "
                          f"для импорта в uniSiter не подтверждено)")
+    ap.add_argument("--normalize-1c", action="store_true",
+                    help="Приводить названия характеристик 1С (позиций без наших карточек) по scripts/param_aliases.json")
     args = ap.parse_args()
     args.out = args.out.resolve()
     if not args.date:
@@ -484,7 +504,7 @@ def main() -> int:
     global DESCRIPTION_LIMIT
     DESCRIPTION_LIMIT = args.description_limit
 
-    global NO_PICTURES, PASS_THROUGH, ZERO_PRICE, APPROVED
+    global NO_PICTURES, PASS_THROUGH, ZERO_PRICE, APPROVED, NORMALIZE_1C, PARAM_ALIASES
     if args.approved:
         # В строке может стоять не только артикул, но и название с ценой —
         # список читают люди. Значим только первый столбец.
@@ -497,6 +517,8 @@ def main() -> int:
     NO_PICTURES = args.no_pictures
     PASS_THROUGH = args.pass_through
     ZERO_PRICE = args.zero_price_for_missing
+    NORMALIZE_1C = args.normalize_1c
+    PARAM_ALIASES = _load_aliases() if NORMALIZE_1C else {}
     offers = collect(args.picture_base, pass_through=args.pass_through,
                      only_ours=args.only_ours, no_pictures=args.no_pictures)
     if not offers:
